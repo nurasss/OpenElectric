@@ -55,3 +55,7 @@ Node.js 26, Podman.
 | `fixtures` | контрольные файлы, общие для ядра и сервера |
 
 Документы: [решения владельца](docs/decisions.md), [контракт обмена](docs/exchange.md), [эксплуатация](docs/operations.md), [протокол QA](docs/qa/OpenElectric-TZ-QA.csv).
+
+## Лицензия
+
+[MIT](LICENSE). Шрифт Noto Sans в `public/fonts` распространяется по [SIL Open Font License 1.1](public/fonts/OFL.txt).
