@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Управление сервером OpenElectric на Podman. Справка: deploy/oel help
+set -euo pipefail
+cd "$(dirname "$0")/.."
+NAME=${OEL_NAME:-oel}
+SITE=${OEL_SITE:-:8080}
+PORT=${OEL_PORT:-8180}
+BACKUPS=${OEL_BACKUP_DIR:-$PWD/backups/$NAME}
+PG=docker.io/library/postgres:18-alpine
+
+pod() {
+  # Наружу открыт только веб-сервер. С доменом Caddy сам получает сертификат TLS.
+  local publish=(-p "127.0.0.1:$PORT:8080")
+  [[ $SITE == :* ]] || publish=(-p 80:80 -p 443:443)
+  podman pod create --name "$NAME" "${publish[@]}" >/dev/null
+}
+secrets() {
+  podman secret exists "$NAME-db-password" && return
+  local p
+  p=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  printf %s "$p" | podman secret create "$NAME-db-password" - >/dev/null
+  printf %s "postgresql://postgres:$p@127.0.0.1/openelectric" | podman secret create "$NAME-db-url" - >/dev/null
+}
+run() { # имя, параметры…
+  local n=$1
+  shift
+  podman run -d --pod "$NAME" --name "$NAME-$n" --restart unless-stopped --security-opt no-new-privileges "$@" >/dev/null
+}
+DBURL=(--secret "$NAME-db-url,type=env,target=OEL_DATABASE_URL")
+BLOBS=(-v "$NAME-blobs:/data/blobs")
+db() {
+  run db --shm-size 256m --secret "$NAME-db-password" -e POSTGRES_PASSWORD_FILE="/run/secrets/$NAME-db-password" \
+    -e POSTGRES_DB=openelectric -v "$NAME-db:/var/lib/postgresql" "$PG" -c listen_addresses=127.0.0.1
+  for _ in $(seq 60); do
+    podman exec "$NAME-db" pg_isready -q -h 127.0.0.1 -U postgres -d openelectric && return
+    sleep 1
+  done
+  echo "PostgreSQL не запустился: podman logs $NAME-db" >&2
+  return 1
+}
+cli() { podman run --rm -i --pod "$NAME" "${DBURL[@]}" "${BLOBS[@]}" oel-api python -m app.cli "$@"; }
+apps() {
+  local env=(-e OEL_AUDIT_RETENTION_DAYS="${OEL_AUDIT_RETENTION_DAYS:-0}" -e OEL_KEY_RETENTION_DAYS="${OEL_KEY_RETENTION_DAYS:-0}")
+  local cookie=1
+  [[ $SITE == :* ]] && cookie=0
+  cli migrate
+  run api --read-only --tmpfs /tmp "${DBURL[@]}" "${BLOBS[@]}" -e OEL_COOKIE_SECURE=$cookie oel-api
+  run worker --read-only --tmpfs /tmp "${DBURL[@]}" "${BLOBS[@]}" "${env[@]}" oel-api python -m app.worker
+  run web -e OEL_SITE="$SITE" -v "$NAME-caddy:/data" oel-web
+  mkdir -p "$BACKUPS"
+  run backup "${DBURL[@]}" -v "$NAME-blobs:/data/blobs:ro" -v "$BACKUPS:/backup:z" \
+    -v "$PWD/deploy/backup.sh:/backup.sh:ro,z" "$PG" sh /backup.sh
+  for _ in $(seq 60); do
+    podman exec "$NAME-web" wget -q -O- http://127.0.0.1:8000/v1/health >/dev/null 2>&1 && break
+    sleep 1
+  done
+  podman exec "$NAME-web" wget -q -O- http://127.0.0.1:8000/v1/health >/dev/null || { echo "API не отвечает: podman logs $NAME-api" >&2; exit 1; }
+  if [[ $SITE == :* ]]; then echo "Готово: http://localhost:$PORT"; else echo "Готово: https://$SITE"; fi
+}
+build() {
+  podman build -q -t oel-api server >/dev/null
+  podman build -q -t oel-web -f deploy/Containerfile.web . >/dev/null
+}
+case ${1:-help} in
+  build) build ;;
+  up)
+    podman pod exists "$NAME" && podman pod rm -f "$NAME" >/dev/null
+    podman image exists oel-api && podman image exists oel-web || build
+    secrets && pod && db && apps
+    ;;
+  down) podman pod rm -f "$NAME" >/dev/null ;; # данные остаются в томах
+  user) shift; cli create-user "$@" ;;
+  verify) cli verify ;;
+  migrate) shift; cli migrate "$@" ;;
+  backup) podman exec "$NAME-backup" sh /backup.sh once ;;
+  restore)
+    # Восстановление всегда идёт в новый экземпляр и не заменяет работающий.
+    src=$(realpath "${2:?укажите папку full/ДАТА или файл points/ВРЕМЯ.dump}")
+    if podman pod exists "$NAME" || podman volume exists "$NAME-db"; then
+      echo "Экземпляр $NAME уже существует. Задайте другое имя: OEL_NAME=oel-restore OEL_PORT=8190" >&2
+      exit 1
+    fi
+    if [[ -d $src ]]; then dump=$src/db.dump blobs=$src/blobs; else dump=$src blobs=$(dirname "$(dirname "$src")")/blobs; fi
+    secrets && pod && db
+    podman exec -i "$NAME-db" sh -c "psql -qU postgres openelectric -c \"DO \\\$\\\$ BEGIN CREATE ROLE oel_app NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END \\\$\\\$\""
+    podman exec -i "$NAME-db" pg_restore -U postgres -d openelectric --exit-on-error <"$dump"
+    tar -C "$blobs" -cf - . | podman run --rm -i --user 0 "${BLOBS[@]}" oel-api tar -C /data/blobs -xf - --no-same-owner
+    podman run --rm --user 0 "${BLOBS[@]}" oel-api chown -R app /data/blobs
+    cli verify && apps
+    ;;
+  *)
+    cat <<'H'
+deploy/oel up                      собрать и запустить (http://localhost:8180)
+deploy/oel build                   пересобрать образы
+deploy/oel user ЛОГИН --org ОРГ [--admin]   создать пользователя, пароль — из stdin
+deploy/oel backup | verify | down
+deploy/oel restore backups/oel/full/ГГГГММДД   восстановить в новый экземпляр (OEL_NAME, OEL_PORT)
+Переменные: OEL_SITE=домен (TLS), OEL_BACKUP_DIR, OEL_BACKUP_SECONDS, OEL_AUDIT_RETENTION_DAYS
+H
+    ;;
+esac

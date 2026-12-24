@@ -1,0 +1,56 @@
+name: Release
+# Пакеты собираются из коммита тега; черновик выпуска публикует ответственный (REL-11).
+on:
+  push: { tags: ['v*'] }
+permissions: { contents: read }
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+  build:
+    needs: checks
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, bundles: 'deb,appimage' }
+          - { os: windows-2025, bundles: nsis }
+          - { os: macos-15, bundles: dmg }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 26, cache: npm }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf
+      - run: npm ci && npm run build
+      - run: npx tauri build --bundles ${{ matrix.bundles }}
+        env:
+          # Без сертификата владельца пакет macOS получает только ad-hoc подпись.
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: |
+            src-tauri/target/release/bundle/*/*.deb
+            src-tauri/target/release/bundle/*/*.AppImage
+            src-tauri/target/release/bundle/*/*.exe
+            src-tauri/target/release/bundle/*/*.dmg
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: { contents: write, id-token: write, attestations: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: in }
+      - run: mkdir out && find in -type f -exec cp {} out/ \;
+      - name: Список компонентов SPDX
+        uses: anchore/sbom-action@v0
+        with: { path: ., format: spdx-json, output-file: out/openelectric.spdx.json, upload-artifact: false }
+      - run: cd out && sha256sum * > SHA256SUMS
+      - name: Происхождение и подпись (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with: { subject-path: 'out/*' }
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "Коммит $GITHUB_SHA, журнал сборки $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" out/*
+        env: { GH_TOKEN: '${{ github.token }}' }

@@ -1,0 +1,1 @@
+{"eventId":"evt_X28_2","kind":"DesignValues","occurredAt":"2026-12-24T10:00:00Z","operationId":"op_X28_2","payload":{"values":[{"dimension":"current","id":"v1","name":"Ток","unit":"mA","value":250}]},"projectId":"prj_demo_19","schemaVersion":1,"source":{"app":"OpenMath","artifactId":"calc","rev":2},"target":"OpenElectric"}

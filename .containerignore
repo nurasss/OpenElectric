@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-desktop
+src-tauri
+server
+backups
+test-results
+fixtures
+.git

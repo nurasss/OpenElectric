@@ -1,0 +1,8 @@
+# Сборочная среда Desktop для Ubuntu 24.04 LTS x64.
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  build-essential ca-certificates curl file libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev \
+  libssl-dev libwebkit2gtk-4.1-dev patchelf pkg-config xz-utils xvfb xdg-utils dbus && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy -c rustfmt
+ENV PATH=/root/.cargo/bin:/node/bin:$PATH
+WORKDIR /w
